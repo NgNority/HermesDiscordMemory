@@ -1,0 +1,26 @@
+name: user_markdown
+version: "0.1.0"
+description: "Per-user isolated Markdown MemoryProvider for multi-user Discord channels and shared sessions."
+author: NgNority
+provides_tools:
+  - HermesDiscordMemory
+provides_hooks: []
+provides_middleware: []
+requires_env: []
+config_keys:
+  - memory.user_markdown
+config_schema:
+  base_dir:
+    type: str
+    required: false
+    description: "Optional directory override for per-user Markdown files (defaults to <hermes_home>/memories/users)."
+  max_chars:
+    type: int
+    required: false
+    default: 4000
+    description: "Maximum character cap per user Markdown file."
+  include_header:
+    type: bool
+    required: false
+    default: true
+    description: "Include a '# User Memory: ...' heading at the top of each user's Markdown file."
