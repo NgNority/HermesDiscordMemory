@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import threading
 from contextvars import ContextVar
@@ -11,7 +12,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent.memory_provider import MemoryProvider, RecallStatus
-from hermes_constants import get_hermes_home
+from hermes_constants import (
+    get_hermes_home,
+    reset_hermes_home_override,
+    set_hermes_home_override,
+)
 
 from .storage import (
     DEFAULT_MAX_CHARS,
@@ -26,6 +31,11 @@ logger = logging.getLogger(__name__)
 PROVIDER_NAME = "user_markdown"
 TOOL_NAME = "HermesDiscordMemory"
 DEFAULT_INCLUDE_HEADER = True
+
+_ALLOWED_TOOL_ARGS = frozenset({"action", "content", "old_text"})
+_FORBIDDEN_TARGET_ARGS = frozenset(
+    {"user_id", "author_id", "user", "username", "platform", "path", "file", "filename", "target"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +77,30 @@ def _coerce_positive_int(value: Any, *, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+def _parse_strict_positive_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a positive integer") from exc
+    if parsed <= 0:
+        raise ValueError(f"{field} must be a positive integer")
+    return parsed
+
+
+def _parse_strict_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    raise ValueError(f"{field} must be a boolean")
+
+
 def _load_provider_config(hermes_home: Path) -> dict[str, Any]:
     """Read ``memory.user_markdown`` from the profile's ``config.yaml``."""
     try:
@@ -96,6 +130,41 @@ def _load_provider_config(hermes_home: Path) -> dict[str, Any]:
     except Exception:
         logger.debug("Could not read %s", config_path, exc_info=True)
         return {}
+
+
+def _write_provider_config(hermes_home: Path, updates: dict[str, Any]) -> None:
+    """Persist ``memory.user_markdown`` fields into ``<hermes_home>/config.yaml``."""
+    from hermes_cli.config import load_config, save_config
+
+    token = set_hermes_home_override(str(hermes_home))
+    try:
+        config = load_config()
+        if not isinstance(config, dict):
+            config = {}
+        memory_cfg = config.get("memory")
+        if not isinstance(memory_cfg, dict):
+            memory_cfg = {}
+            config["memory"] = memory_cfg
+        section = memory_cfg.get(PROVIDER_NAME)
+        if not isinstance(section, dict):
+            section = {}
+        else:
+            section = dict(section)
+
+        for key, value in updates.items():
+            if value is None or (key == "base_dir" and isinstance(value, str) and not value.strip()):
+                section.pop(key, None)
+            else:
+                section[key] = value
+
+        if section:
+            memory_cfg[PROVIDER_NAME] = section
+        else:
+            memory_cfg.pop(PROVIDER_NAME, None)
+
+        save_config(config)
+    finally:
+        reset_hermes_home_override(token)
 
 
 class UserMarkdownMemoryProvider(MemoryProvider):
@@ -134,9 +203,6 @@ class UserMarkdownMemoryProvider(MemoryProvider):
         self._last_recall: Optional[RecallStatus] = None
         self._turn_var: ContextVar[Optional[_TurnBinding]] = ContextVar(
             f"user_markdown_turn_{id(self)}", default=None
-        )
-        self._recall_var: ContextVar[Optional[RecallStatus]] = ContextVar(
-            f"user_markdown_recall_{id(self)}", default=None
         )
 
     @property
@@ -205,7 +271,6 @@ class UserMarkdownMemoryProvider(MemoryProvider):
             self._session_speakers.clear()
             self._last_recall = None
         self._turn_var.set(None)
-        self._recall_var.set(None)
 
     def _ensure_store(self) -> UserMemoryStore:
         if self._store is None:
@@ -234,9 +299,24 @@ class UserMarkdownMemoryProvider(MemoryProvider):
             return self._session_speakers.get(effective_key)
 
     def _set_recall_status(self, status: Optional[RecallStatus]) -> None:
-        self._recall_var.set(status)
         with self._state_lock:
             self._last_recall = status
+
+    def system_prompt_block(self) -> str:
+        return (
+            "## Per-User Memory (`HermesDiscordMemory`)\n"
+            f"Use the `{TOOL_NAME}` tool (`add`, `replace`, `remove`, `read`) to store and "
+            "maintain durable personal facts, preferences, and context for the **active human "
+            "speaker** of the current turn.\n"
+            f"- `{TOOL_NAME}` is strictly and automatically scoped to the current speaker's "
+            "isolated Markdown file — never attempt to read or modify another user's memory.\n"
+            "- When `<user_memory user=\"...\" id=\"...\">` is injected into a turn, it belongs "
+            "exclusively to that named speaker.\n"
+            "- Keep Hermes's built-in `MEMORY.md` (`memory` tool) reserved for server-wide or "
+            "bot-wide knowledge shared across all users.\n"
+            f"- Each user's file is capped at {self._max_chars} characters; condense or replace "
+            "stale entries if the limit is reached."
+        )
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs: Any) -> None:
         session_id = str(kwargs.get("session_id") or self._session_id or "")
@@ -317,18 +397,241 @@ class UserMarkdownMemoryProvider(MemoryProvider):
         return f'<user_memory user="{escaped_user}" id="{escaped_id}">\n{content}\n</user_memory>'
 
     def recall_status(self) -> Optional[RecallStatus]:
-        status = self._recall_var.get()
-        if status is not None:
-            return status
         with self._state_lock:
             return self._last_recall
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return []
+        return [
+            {
+                "name": TOOL_NAME,
+                "description": (
+                    "Read or update the persistent per-user Markdown memory file for the active "
+                    "human speaker of the current turn. Strictly isolated to the current speaker "
+                    "(never accepts a user ID or file path). Use 'add' to append a durable personal "
+                    "fact, 'replace' to update an existing entry matched by unique substring "
+                    "'old_text', 'remove' to delete an entry matched by 'old_text', or 'read' to "
+                    "inspect current entries and character budget."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "replace", "remove", "read"],
+                            "description": "Operation to perform on the active speaker's memory file.",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Fact text to store (required for 'add' and 'replace').",
+                        },
+                        "old_text": {
+                            "type": "string",
+                            "description": (
+                                "Unique substring or full text of the entry to modify or delete "
+                                "(required for 'replace' and 'remove')."
+                            ),
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+
+    def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
+        if tool_name != TOOL_NAME:
+            return json.dumps(
+                {"success": False, "error": f"Unknown tool '{tool_name}' for provider '{self.name}'."},
+                ensure_ascii=False,
+            )
+
+        if not isinstance(args, dict):
+            return json.dumps(
+                {"success": False, "error": "Tool arguments must be a JSON object."},
+                ensure_ascii=False,
+            )
+
+        extra_keys = set(args.keys()) - _ALLOWED_TOOL_ARGS
+        if extra_keys:
+            forbidden = sorted(extra_keys & _FORBIDDEN_TARGET_ARGS)
+            if forbidden:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"Forbidden parameter(s): {', '.join(forbidden)}. "
+                            f"{TOOL_NAME} is strictly scoped to the active speaker and cannot "
+                            "target another user or file path."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": f"Unsupported parameter(s): {', '.join(sorted(extra_keys))}.",
+                },
+                ensure_ascii=False,
+            )
+
+        action = str(args.get("action") or "").strip().lower()
+        if action not in {"add", "replace", "remove", "read"}:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": f"Invalid action '{action}'. Use one of: add, replace, remove, read.",
+                },
+                ensure_ascii=False,
+            )
+
+        speaker = self._resolve_speaker(str(kwargs.get("session_id") or ""))
+        if speaker is None:
+            return json.dumps(
+                {
+                    "success": False,
+                    "action": action,
+                    "error": (
+                        "No active human speaker for this turn (bot message or missing author_id); "
+                        "per-user memory is unavailable."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+
+        if action != "read" and self._agent_context != "primary":
+            return json.dumps(
+                {
+                    "success": False,
+                    "action": action,
+                    "error": (
+                        f"Per-user memory writes are disabled in '{self._agent_context}' context."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+
+        store = self._ensure_store()
+        try:
+            if action == "read":
+                result = store.read(speaker.platform, speaker.author_id)
+            elif action == "add":
+                result = store.add(
+                    speaker.platform,
+                    speaker.author_id,
+                    str(args.get("content") or ""),
+                    author_name=speaker.author_name,
+                )
+            elif action == "replace":
+                result = store.replace(
+                    speaker.platform,
+                    speaker.author_id,
+                    str(args.get("old_text") or ""),
+                    str(args.get("content") or ""),
+                    author_name=speaker.author_name,
+                )
+            else:
+                result = store.remove(
+                    speaker.platform,
+                    speaker.author_id,
+                    str(args.get("old_text") or ""),
+                    author_name=speaker.author_name,
+                )
+        except ValueError as exc:
+            result = {"success": False, "action": action, "error": str(exc)}
+
+        return json.dumps(result, ensure_ascii=False)
+
+    def get_config_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": "base_dir",
+                "description": "Directory for per-user Markdown files (blank = <hermes_home>/memories/users)",
+                "type": "text",
+                "default": "",
+            },
+            {
+                "key": "max_chars",
+                "description": "Maximum character cap per user Markdown file",
+                "type": "integer",
+                "default": DEFAULT_MAX_CHARS,
+                "minimum": 100,
+            },
+            {
+                "key": "include_header",
+                "description": "Include a Markdown heading at the top of each user memory file",
+                "type": "boolean",
+                "default": DEFAULT_INCLUDE_HEADER,
+            },
+        ]
+
+    def save_config(self, values: dict[str, Any], hermes_home: str) -> None:
+        self.write_config_fields(values, hermes_home)
+
+    def get_status_config(self, provider_config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        cfg = provider_config if isinstance(provider_config, dict) else {}
+        home = self._hermes_home or get_hermes_home()
+        raw_base = str(cfg.get("base_dir") or "").strip()
+        resolved_base = (
+            Path(raw_base).expanduser()
+            if raw_base and Path(raw_base).expanduser().is_absolute()
+            else (home / raw_base if raw_base else home / "memories" / "users")
+        )
+        return {
+            "base_dir": str(resolved_base),
+            "max_chars": _coerce_positive_int(cfg.get("max_chars"), default=DEFAULT_MAX_CHARS),
+            "include_header": _coerce_bool(cfg.get("include_header"), default=DEFAULT_INCLUDE_HEADER),
+        }
+
+    def read_config_fields(self, hermes_home: str) -> dict[str, Any]:
+        home = Path(hermes_home).expanduser()
+        cfg = _load_provider_config(home)
+        values: dict[str, Any] = {}
+        if str(cfg.get("base_dir") or "").strip():
+            values["base_dir"] = str(cfg["base_dir"]).strip()
+        if "max_chars" in cfg and cfg["max_chars"] is not None:
+            values["max_chars"] = _coerce_positive_int(cfg["max_chars"], default=DEFAULT_MAX_CHARS)
+        if "include_header" in cfg and cfg["include_header"] is not None:
+            values["include_header"] = _coerce_bool(cfg["include_header"], default=DEFAULT_INCLUDE_HEADER)
+        return {
+            "values": values,
+            "placeholders": {
+                "base_dir": str(home / "memories" / "users"),
+                "max_chars": str(DEFAULT_MAX_CHARS),
+            },
+        }
+
+    def write_config_fields(self, values: dict[str, Any], hermes_home: str) -> None:
+        if not isinstance(values, dict):
+            raise ValueError("Configuration values must be a mapping")
+
+        sanitized: dict[str, Any] = {}
+        if "base_dir" in values:
+            raw_dir = values["base_dir"]
+            if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
+                sanitized["base_dir"] = None
+            elif isinstance(raw_dir, (str, Path)):
+                sanitized["base_dir"] = str(raw_dir).strip()
+            else:
+                raise ValueError("base_dir must be a string path")
+
+        if "max_chars" in values:
+            raw_max = values["max_chars"]
+            if raw_max is None or (isinstance(raw_max, str) and not raw_max.strip()):
+                sanitized["max_chars"] = None
+            else:
+                sanitized["max_chars"] = _parse_strict_positive_int(raw_max, "max_chars")
+
+        if "include_header" in values:
+            raw_hdr = values["include_header"]
+            if raw_hdr is None or (isinstance(raw_hdr, str) and not raw_hdr.strip()):
+                sanitized["include_header"] = None
+            else:
+                sanitized["include_header"] = _parse_strict_bool(raw_hdr, "include_header")
+
+        _write_provider_config(Path(hermes_home).expanduser(), sanitized)
 
     def shutdown(self) -> None:
         with self._state_lock:
             self._session_speakers.clear()
             self._last_recall = None
         self._turn_var.set(None)
-        self._recall_var.set(None)
