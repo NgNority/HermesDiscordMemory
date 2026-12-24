@@ -74,7 +74,7 @@ Expected: exit code 0 or 5 (no tests collected yet, zero import errors).
 
 - [ ] **Step 1: Write failing tests in `tests/test_storage.py`**
   - Valid filename formatting (`discord_123456789012345678.md`) and benign character sanitization (`alice:123` -> `discord_alice_123.md`).
-  - Path traversal rejection: `../../etc/passwd`, `../123456`, `a/b`, `a\b`, `foo\x00bar`, empty/whitespace, `..` all raise `ValueError`.
+  - Path traversal rejection: `../../outside/secret`, `../123456`, `a/b`, `a\b`, `foo\x00bar`, empty/whitespace, `..` all raise `ValueError`.
   - Symlink escape rejection: symlink inside `base_dir` pointing to an outside file raises `ValueError` on read and write.
   - `add`, `read`, `replace`, `remove` CRUD lifecycle, exact-match vs substring match, duplicate `add` idempotency, ambiguous match error, missing match error, removing last entry removes the file cleanly.
   - `include_header=True` vs `include_header=False` file rendering.
@@ -118,7 +118,7 @@ Expected: exit code 0 or 5 (no tests collected yet, zero import errors).
   - **Bot & CLI fallback + non-leakage:** `author_is_bot=True` or missing `author_id` immediately following a human turn clears active speaker (`prefetch` returns `""`, `HermesDiscordMemory` refuses/no-ops cleanly without creating or modifying any file).
   - **Platform fallback from `initialize()`:** Matches real Hermes `agent/turn_context.py` behavior where `on_turn_start` omits `platform` and `session_id`.
   - **Tool security isolation:** Tool schema has `name == "HermesDiscordMemory"`, `additionalProperties == False`, and exposes no `user_id`/`author_id`/`platform`/`path` parameter; passing injected `user_id`/`path` in `handle_tool_call` is explicitly refused without touching any file.
-  - **Malicious `author_id` in `on_turn_start`:** `author_id="../../etc/passwd"` safely degrades to no active speaker (no file created, no exception leaked).
+  - **Malicious `author_id` in `on_turn_start`:** `author_id="../../outside/secret"` safely degrades to no active speaker (no file created, no exception leaked).
   - **Profile scoping & `config.yaml`:** Default `base_dir` resolves via `get_hermes_home() / "memories" / "users"`; `memory.user_markdown` (`base_dir`, `max_chars`, `include_header`) in `<hermes_home>/config.yaml` overrides defaults; `save_config`, `read_config_fields`, `write_config_fields`, and `get_status_config` work per profile; non-primary `agent_context` (`"subagent"`, `"cron"`) refuses writes.
   - **Native `MEMORY.md` untouched:** Writing via `HermesDiscordMemory` never creates or modifies `<hermes_home>/memories/MEMORY.md` or `USER.md`.
 
